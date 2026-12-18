@@ -1,0 +1,124 @@
+name: Upload to Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Ветка для релиза"
+        required: true
+        default: "main"
+      title:
+        description: "Заголовок релиза"
+        required: true
+      description:
+        description: "Описание релиза"
+        required: false
+        default: ""
+      urls:
+        description: "Ссылки через запятую (с http://, https:// или без)"
+        required: true
+      threads:
+        description: "Потоков скачивания (1-130)"
+        required: false
+        default: "10"
+
+permissions:
+  contents: write
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+
+      - name: Download files (keep URL paths)
+        env:
+          URLS: ${{ inputs.urls }}
+          THREADS: ${{ inputs.threads }}
+        run: |
+          python3 - << 'PY'
+          import os, re, subprocess, sys
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          from urllib.parse import urlsplit, unquote
+
+          raw = os.environ["URLS"]
+          items = [u.strip() for u in re.split(r"[,\s;]+", raw) if u.strip()]
+          if not items:
+              print("::error::Нет ссылок"); sys.exit(1)
+
+          try:
+              threads = int(os.environ.get("THREADS") or 10)
+          except ValueError:
+              threads = 10
+          threads = max(1, min(130, threads))
+          threads = min(threads, len(items))
+          print(f"Файлов: {len(items)}, потоков: {threads}")
+
+          os.makedirs("out", exist_ok=True)
+
+          # заранее считаем пути, чтобы без гонок развести дубликаты
+          jobs, used = [], set()
+          for i, u in enumerate(items, 1):
+              full = u if re.match(r"^https?://", u, re.I) else "https://" + u
+              p = urlsplit(full)
+              rel = unquote(p.path).lstrip("/")
+              if not rel or rel.endswith("/"):
+                  rel += f"file_{i}"
+              rel = os.path.normpath(rel)
+              if rel.startswith(".."):
+                  print(f"::error::Плохой путь: {u}"); sys.exit(1)
+              if rel in used:
+                  rel = os.path.join(p.netloc, rel)
+              k, base = 1, rel
+              while rel in used:
+                  k += 1
+                  rel = f"{k}_{base}"
+              used.add(rel)
+              jobs.append((full, rel))
+
+          def fetch(full, rel):
+              dest = os.path.join("out", rel)
+              os.makedirs(os.path.dirname(dest), exist_ok=True)
+              subprocess.run(
+                  ["curl", "-fL", "-sS", "--retry", "3", "--connect-timeout", "30",
+                   "-o", dest, full], check=True)
+              return full, rel
+
+          failed = 0
+          with ThreadPoolExecutor(max_workers=threads) as ex:
+              futs = {ex.submit(fetch, f, r): (f, r) for f, r in jobs}
+              for fut in as_completed(futs):
+                  f, r = futs[fut]
+                  try:
+                      fut.result()
+                      print(f"OK   {f} => {r}")
+                  except Exception as e:
+                      failed += 1
+                      print(f"::error::FAIL {f}: {e}")
+          if failed:
+              sys.exit(1)
+          PY
+          find out -type f | wc -l
+
+      - name: Zip
+        run: |
+          cd out
+          zip -qr ../zip.zip .
+          cd ..
+          ls -lh zip.zip
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: ${{ inputs.title }}
+          NOTES: ${{ inputs.description }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          tag="release-$(date +%Y%m%d-%H%M%S)"
+          gh release create "$tag" zip.zip \
+            --target "$BRANCH" \
+            --title "$TITLE" \
+            --notes "$NOTES"
